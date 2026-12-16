@@ -1,0 +1,376 @@
+// Brightpath: database design (ER diagram)
+// Paste into https://dbdiagram.io to see the diagram, then export as PNG to docs/erd.png
+// Keep this file in the repo as docs/erd.dbml
+//
+// Not drawn here (Laravel creates them): password_reset_tokens, sessions, cache, cache_locks,
+// jobs, job_batches, failed_jobs, notifications, passkeys, personal_access_tokens (Phase 8).
+
+Project Brightpath {
+  database_type: 'MySQL'
+  Note: 'Learning platform with an AI tutor. Laravel 13.'
+}
+
+// ─────────────────────────────────────────────
+// Users and roles
+// ─────────────────────────────────────────────
+
+Table users {
+  id bigint [pk, increment]
+  name varchar
+  email varchar [unique]
+  email_verified_at timestamp [null]
+  password varchar
+  role varchar [default: 'student', note: 'PHP enum UserRole: admin, instructor, student']
+  bio text [null]
+  avatar_path varchar [null]
+  remember_token varchar [null]
+  created_at timestamp
+  updated_at timestamp
+  Note: 'The starter kit also adds two-factor columns. Keep them.'
+}
+
+Table instructor_requests {
+  id bigint [pk, increment]
+  user_id bigint [ref: > users.id]
+  motivation text
+  status varchar [default: 'pending', note: 'pending, approved, rejected']
+  reviewed_by bigint [null, ref: > users.id, note: 'The admin who decided']
+  reviewed_at timestamp [null]
+  rejection_reason text [null]
+  created_at timestamp
+  updated_at timestamp
+
+  indexes {
+    (user_id, status)
+  }
+}
+
+// ─────────────────────────────────────────────
+// Catalog: categories, courses, sections, lessons
+// ─────────────────────────────────────────────
+
+Table categories {
+  id bigint [pk, increment]
+  name varchar
+  slug varchar [unique]
+  description text [null]
+  created_at timestamp
+  updated_at timestamp
+}
+
+Table courses {
+  id bigint [pk, increment]
+  instructor_id bigint [ref: > users.id]
+  category_id bigint [ref: > categories.id]
+  title varchar
+  slug varchar [unique]
+  summary varchar [note: 'Short text for catalog cards']
+  description text
+  thumbnail_path varchar [null]
+  difficulty varchar [note: 'PHP enum Difficulty: beginner, intermediate, advanced']
+  status varchar [default: 'draft', note: 'PHP enum CourseStatus: draft, pending_review, published']
+  submitted_at timestamp [null]
+  published_at timestamp [null]
+  created_at timestamp
+  updated_at timestamp
+  deleted_at timestamp [null, note: 'Soft deletes']
+
+  indexes {
+    (status, published_at)
+    instructor_id
+    category_id
+  }
+}
+
+Table sections {
+  id bigint [pk, increment]
+  course_id bigint [ref: > courses.id]
+  title varchar
+  position int [note: 'Order inside the course (drag and drop)']
+  created_at timestamp
+  updated_at timestamp
+
+  indexes {
+    (course_id, position)
+  }
+}
+
+Table lessons {
+  id bigint [pk, increment]
+  section_id bigint [ref: > sections.id]
+  title varchar
+  slug varchar
+  type varchar [note: 'PHP enum LessonType: video, text, quran, quiz']
+  position int
+  is_preview boolean [default: false, note: 'Visible without enrolling']
+  duration_minutes int [null]
+
+  // type = text
+  content longtext [null]
+
+  // type = video (YouTube Data API)
+  youtube_video_id varchar [null]
+
+  // type = quran (AlQuran Cloud API)
+  quran_surah int [null, note: '1 to 114']
+  quran_ayah_from int [null]
+  quran_ayah_to int [null]
+
+  // Background reading (Wikipedia API), filled by a queued job
+  wikipedia_title varchar [null]
+  wikipedia_summary text [null]
+  wikipedia_fetched_at timestamp [null]
+
+  created_at timestamp
+  updated_at timestamp
+  deleted_at timestamp [null]
+
+  indexes {
+    (section_id, position)
+    (section_id, slug) [unique]
+  }
+  Note: 'A lesson reaches its course through its section (has-many-through).'
+}
+
+// ─────────────────────────────────────────────
+// Learning: enrollments, progress, reviews, certificates
+// ─────────────────────────────────────────────
+
+Table enrollments {
+  id bigint [pk, increment]
+  user_id bigint [ref: > users.id]
+  course_id bigint [ref: > courses.id]
+  progress_percent tinyint [default: 0]
+  last_lesson_id bigint [null, ref: > lessons.id, note: 'For "Continue where you left off"']
+  completed_at timestamp [null]
+  created_at timestamp [note: 'Enrollment date']
+  updated_at timestamp
+
+  indexes {
+    (user_id, course_id) [unique, note: 'A student enrolls in a course only once']
+    course_id
+  }
+}
+
+Table lesson_progress {
+  id bigint [pk, increment]
+  user_id bigint [ref: > users.id]
+  lesson_id bigint [ref: > lessons.id]
+  completed_at timestamp
+  created_at timestamp
+  updated_at timestamp
+
+  indexes {
+    (user_id, lesson_id) [unique]
+  }
+  Note: 'One row per completed lesson. enrollments.progress_percent is calculated from these rows.'
+}
+
+Table reviews {
+  id bigint [pk, increment]
+  user_id bigint [ref: > users.id]
+  course_id bigint [ref: > courses.id]
+  rating tinyint [note: '1 to 5']
+  body text [null]
+  created_at timestamp
+  updated_at timestamp
+
+  indexes {
+    (user_id, course_id) [unique, note: 'One review per student per course']
+  }
+}
+
+Table certificates {
+  id bigint [pk, increment]
+  user_id bigint [ref: > users.id]
+  course_id bigint [ref: > courses.id]
+  code varchar [unique, note: 'Public verification code: /certificates/{code}']
+  pdf_path varchar [null, note: 'Filled when the queued PDF job finishes']
+  issued_at timestamp
+  created_at timestamp
+  updated_at timestamp
+
+  indexes {
+    (user_id, course_id) [unique]
+  }
+}
+
+// ─────────────────────────────────────────────
+// Quizzes
+// ─────────────────────────────────────────────
+
+Table quizzes {
+  id bigint [pk, increment]
+  lesson_id bigint [unique, ref: - lessons.id, note: 'One-to-one: a lesson of type quiz has one quiz']
+  pass_mark_percent tinyint [default: 70]
+  time_limit_minutes int [null, note: 'Null = no timer']
+  max_attempts int [null, note: 'Null = unlimited']
+  shuffle_questions boolean [default: false]
+  created_at timestamp
+  updated_at timestamp
+}
+
+Table questions {
+  id bigint [pk, increment]
+  quiz_id bigint [ref: > quizzes.id]
+  body text
+  type varchar [note: 'single_choice, multiple_choice, true_false']
+  explanation text [null, note: 'Shown after submitting']
+  points int [default: 1]
+  position int
+  source varchar [default: 'manual', note: 'manual, open_trivia, ai']
+  is_published boolean [default: true, note: 'AI-generated questions start as false until the instructor reviews them']
+  created_at timestamp
+  updated_at timestamp
+
+  indexes {
+    (quiz_id, position)
+  }
+}
+
+Table question_options {
+  id bigint [pk, increment]
+  question_id bigint [ref: > questions.id]
+  body varchar
+  is_correct boolean [default: false]
+  position int
+  created_at timestamp
+  updated_at timestamp
+}
+
+Table quiz_attempts {
+  id bigint [pk, increment]
+  quiz_id bigint [ref: > quizzes.id]
+  user_id bigint [ref: > users.id]
+  started_at timestamp
+  expires_at timestamp [null, note: 'started_at + time limit. Checked on the server, not only in the browser']
+  submitted_at timestamp [null, note: 'Null = still in progress']
+  score_percent tinyint [null]
+  passed boolean [null]
+  created_at timestamp
+  updated_at timestamp
+
+  indexes {
+    (quiz_id, user_id)
+  }
+  Note: 'Unfinished attempts older than 30 days are removed with the Prunable trait.'
+}
+
+Table attempt_answers {
+  id bigint [pk, increment]
+  quiz_attempt_id bigint [ref: > quiz_attempts.id]
+  question_id bigint [ref: > questions.id]
+  question_option_id bigint [ref: > question_options.id]
+  created_at timestamp
+  updated_at timestamp
+
+  indexes {
+    (quiz_attempt_id, question_id, question_option_id) [unique]
+  }
+  Note: 'One row per chosen option. A multiple-choice question can have several rows in one attempt.'
+}
+
+// ─────────────────────────────────────────────
+// Shared (polymorphic): comments, tags, attachments
+// ─────────────────────────────────────────────
+
+Table comments {
+  id bigint [pk, increment]
+  user_id bigint [ref: > users.id]
+  commentable_type varchar [note: 'App\\Models\\Lesson or App\\Models\\Course (use a morph map)']
+  commentable_id bigint
+  parent_id bigint [null, ref: > comments.id, note: 'Replies point to the comment they answer']
+  body text
+  is_instructor_answer boolean [default: false, note: 'Highlighted answer in lesson Q&A']
+  created_at timestamp
+  updated_at timestamp
+  deleted_at timestamp [null]
+
+  indexes {
+    (commentable_type, commentable_id)
+    parent_id
+  }
+}
+
+Table tags {
+  id bigint [pk, increment]
+  name varchar
+  slug varchar [unique]
+  created_at timestamp
+  updated_at timestamp
+}
+
+Table taggables {
+  tag_id bigint [ref: > tags.id]
+  taggable_type varchar [note: 'Course or Lesson']
+  taggable_id bigint
+
+  indexes {
+    (tag_id, taggable_type, taggable_id) [pk]
+    (taggable_type, taggable_id)
+  }
+  Note: 'Polymorphic many-to-many: one tag can be used on courses and lessons.'
+}
+
+Table attachments {
+  id bigint [pk, increment]
+  attachable_type varchar [note: 'Lesson or Course']
+  attachable_id bigint
+  uploaded_by bigint [ref: > users.id]
+  disk varchar [default: 'local', note: 'local now, S3-compatible later']
+  path varchar
+  original_name varchar
+  mime_type varchar
+  size_bytes bigint
+  created_at timestamp
+  updated_at timestamp
+
+  indexes {
+    (attachable_type, attachable_id)
+  }
+}
+
+// ─────────────────────────────────────────────
+// AI tutor (Phase 7)
+// ─────────────────────────────────────────────
+
+Table lesson_chunks {
+  id bigint [pk, increment]
+  lesson_id bigint [ref: > lessons.id]
+  chunk_index int [note: 'Order of the chunk inside the lesson']
+  content text
+  embedding json [note: 'Array of floats from the AI SDK. Similarity is calculated in PHP']
+  embedding_model varchar [note: 'So you know which chunks to rebuild if you change models']
+  token_count int [null]
+  created_at timestamp
+  updated_at timestamp
+
+  indexes {
+    (lesson_id, chunk_index) [unique]
+  }
+}
+
+Table tutor_conversations {
+  id bigint [pk, increment]
+  user_id bigint [ref: > users.id]
+  course_id bigint [ref: > courses.id]
+  title varchar [null]
+  created_at timestamp
+  updated_at timestamp
+
+  indexes {
+    (user_id, course_id)
+  }
+  Note: 'If the Laravel AI SDK version you install ships its own conversation tables, use those instead of these two.'
+}
+
+Table tutor_messages {
+  id bigint [pk, increment]
+  tutor_conversation_id bigint [ref: > tutor_conversations.id]
+  role varchar [note: 'user, assistant']
+  content longtext
+  input_tokens int [null]
+  output_tokens int [null]
+  created_at timestamp
+  updated_at timestamp
+}
