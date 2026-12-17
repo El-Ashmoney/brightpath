@@ -24,9 +24,17 @@ Table users {
   bio text [null]
   avatar_path varchar [null]
   remember_token varchar [null]
+  is_system boolean [default: false, note: 'True only for the "Brightpath Team" account. It cannot log in']
   created_at timestamp
   updated_at timestamp
-  Note: 'The starter kit also adds two-factor columns. Keep them.'
+  deleted_at timestamp [null, note: 'Soft deletes. Set when the user deletes their account']
+  Note: '''
+  The starter kit also adds two-factor columns. Keep them.
+  Deleting an account = soft delete + anonymize: name becomes "Deleted user",
+  email becomes deleted-{id}@brightpath.invalid (frees the real email for a new sign-up),
+  password is randomized, avatar, bio, two-factor data, passkeys, sessions and API tokens are removed.
+  The row stays, so every foreign key that points to it stays valid.
+  '''
 }
 
 Table instructor_requests {
@@ -60,7 +68,7 @@ Table categories {
 
 Table courses {
   id bigint [pk, increment]
-  instructor_id bigint [ref: > users.id]
+  instructor_id bigint [ref: > users.id, note: 'restrictOnDelete. When an instructor deletes their account, their courses move to the Brightpath Team account']
   category_id bigint [ref: > categories.id]
   title varchar
   slug varchar [unique]
@@ -68,18 +76,41 @@ Table courses {
   description text
   thumbnail_path varchar [null]
   difficulty varchar [note: 'PHP enum Difficulty: beginner, intermediate, advanced']
-  status varchar [default: 'draft', note: 'PHP enum CourseStatus: draft, pending_review, published']
-  submitted_at timestamp [null]
-  published_at timestamp [null]
+  status varchar [default: 'draft', note: 'PHP enum CourseStatus: draft, published, archived. Controlled by the instructor']
+  published_at timestamp [null, note: 'First time the instructor published it']
+  suspended_at timestamp [null, note: 'Set by an admin. A suspended course is hidden whatever its status']
+  suspended_by bigint [null, ref: > users.id]
+  suspension_reason text [null, note: 'Shown to the instructor']
   created_at timestamp
   updated_at timestamp
   deleted_at timestamp [null, note: 'Soft deletes']
 
   indexes {
-    (status, published_at)
+    (status, suspended_at, published_at)
     instructor_id
     category_id
   }
+  Note: '''
+  Visible in the catalog = status is published AND suspended_at is null.
+  Publishing requires: a description, a thumbnail, at least one section and one lesson (checked by code, not by an admin).
+  Archived = no new enrollments, but enrolled students keep access.
+  '''
+}
+
+Table course_transfers {
+  id bigint [pk, increment]
+  course_id bigint [ref: > courses.id]
+  from_user_id bigint [ref: > users.id]
+  to_user_id bigint [ref: > users.id]
+  transferred_by bigint [null, ref: > users.id, note: 'The admin who did it. Null when done automatically on account deletion']
+  reason varchar [note: 'account_deleted, admin_reassigned']
+  created_at timestamp
+  updated_at timestamp
+
+  indexes {
+    course_id
+  }
+  Note: 'History of who owned each course. Lets an admin hand an orphaned course to a new instructor later.'
 }
 
 Table sections {
@@ -100,7 +131,7 @@ Table lessons {
   section_id bigint [ref: > sections.id]
   title varchar
   slug varchar
-  type varchar [note: 'PHP enum LessonType: video, text, quran, quiz']
+  type varchar [note: 'PHP enum LessonType: video, text, quiz']
   position int
   is_preview boolean [default: false, note: 'Visible without enrolling']
   duration_minutes int [null]
@@ -110,16 +141,6 @@ Table lessons {
 
   // type = video (YouTube Data API)
   youtube_video_id varchar [null]
-
-  // type = quran (AlQuran Cloud API)
-  quran_surah int [null, note: '1 to 114']
-  quran_ayah_from int [null]
-  quran_ayah_to int [null]
-
-  // Background reading (Wikipedia API), filled by a queued job
-  wikipedia_title varchar [null]
-  wikipedia_summary text [null]
-  wikipedia_fetched_at timestamp [null]
 
   created_at timestamp
   updated_at timestamp
@@ -281,7 +302,7 @@ Table comments {
   commentable_id bigint
   parent_id bigint [null, ref: > comments.id, note: 'Replies point to the comment they answer']
   body text
-  is_instructor_answer boolean [default: false, note: 'Highlighted answer in lesson Q&A']
+  accepted_answer_id bigint [null, ref: > comments.id, note: 'Set on a question: the reply chosen as the answer. Null = unanswered']
   created_at timestamp
   updated_at timestamp
   deleted_at timestamp [null]
@@ -328,6 +349,27 @@ Table attachments {
   indexes {
     (attachable_type, attachable_id)
   }
+}
+
+Table reports {
+  id bigint [pk, increment]
+  user_id bigint [ref: > users.id, note: 'Who reported it']
+  reportable_type varchar [note: 'Course, Lesson, Comment or Review']
+  reportable_id bigint
+  reason varchar [note: 'spam, inappropriate, copyright, misleading, other']
+  details text [null]
+  status varchar [default: 'open', note: 'open, dismissed, actioned']
+  handled_by bigint [null, ref: > users.id, note: 'The admin who handled it']
+  handled_at timestamp [null]
+  created_at timestamp
+  updated_at timestamp
+
+  indexes {
+    (reportable_type, reportable_id)
+    status
+    (user_id, reportable_type, reportable_id) [unique, note: 'One report per user per item']
+  }
+  Note: 'Admins review reports, not every course. Many open reports on one course moves it to the top of the queue.'
 }
 
 // ─────────────────────────────────────────────
